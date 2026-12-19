@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RoboCar R4 - Hand Gesture Controller</title>
+  <!-- MediaPipe Hands CDN -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <style>
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body {
+      margin: 0; padding: 20px; background: #0f172a; color: #f8fafc;
+      display: flex; flex-direction: column; align-items: center; gap: 16px;
+    }
+    .header { text-align: center; }
+    .controls { display: flex; gap: 12px; align-items: center; }
+    button {
+      padding: 10px 20px; border: none; border-radius: 8px; font-weight: 600;
+      cursor: pointer; background: #3b82f6; color: white; transition: 0.2s;
+    }
+    button:hover { background: #2563eb; }
+    button.connected { background: #10b981; }
+    .status-badge {
+      padding: 8px 14px; border-radius: 8px; background: #1e293b;
+      font-size: 14px; border: 1px solid #334155;
+    }
+    .viewport {
+      position: relative; width: 640px; max-width: 100%; aspect-ratio: 4/3;
+      background: #000; border-radius: 12px; overflow: hidden;
+      border: 2px solid #334155;
+    }
+    video { display: none; }
+    canvas { width: 100%; height: 100%; transform: scaleX(-1); } /* Mirror view */
+    .hud {
+      position: absolute; bottom: 12px; left: 12px; right: 12px;
+      display: flex; justify-content: space-between;
+      background: rgba(15, 23, 42, 0.8); padding: 10px 16px;
+      border-radius: 8px; backdrop-filter: blur(4px);
+    }
+    .cmd-display { font-size: 20px; font-weight: 700; color: #38bdf8; }
+  </style>
+</head>
+<body>
+
+  <div class="header">
+    <h2>RoboCar R4 — Hand Gesture Vision</h2>
+  </div>
+
+  <div class="controls">
+    <button id="btnConnect">Hubungkan ke RoboCar_R4</button>
+    <div class="status-badge" id="bleStatus">BLE: Terputus</div>
+  </div>
+
+  <div class="viewport">
+    <video id="inputVideo" playsinline></video>
+    <canvas id="outputCanvas" width="640" height="480"></canvas>
+    <div class="hud">
+      <div>Gestur: <strong id="gestureText">Menunggu kamera...</strong></div>
+      <div class="cmd-display">CMD: <span id="cmdText">S</span></div>
+    </div>
+  </div>
+
+  <script>
+    // --- 1. KONFIGURASI BLE (WAJIB HURUF KECIL UNTUK WEB BLUETOOTH API) ---
+    const SERVICE_UUID = '19b10000-e8f2-537e-4f6c-d104768a1214';
+    const CHAR_UUID    = '19b10001-e8f2-537e-4f6c-d104768a1214';
+
+    let bleDevice = null;
+    let commandChar = null;
+    let isWriting = false;
+    let lastSentCommand = 'S';
+
+    const btnConnect = document.getElementById('btnConnect');
+    const bleStatus  = document.getElementById('bleStatus');
+    const gestureText = document.getElementById('gestureText');
+    const cmdText    = document.getElementById('cmdText');
+
+    // Koneksi Web Bluetooth
+    btnConnect.addEventListener('click', async () => {
+      try {
+        bleStatus.textContent = 'BLE: Memindai...';
+       bleDevice = await navigator.bluetooth.requestDevice({
+        acceptAllDevices: true,
+        optionalServices: [SERVICE_UUID]
+        });
+
+        bleDevice.addEventListener('gattserverdisconnected', () => {
+          bleStatus.textContent = 'BLE: Terputus';
+          btnConnect.textContent = 'Hubungkan ke RoboCar_R4';
+          btnConnect.classList.remove('connected');
+          commandChar = null;
+        });
+
+        const server = await bleDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        commandChar = await service.getCharacteristic(CHAR_UUID);
+
+        bleStatus.textContent = 'BLE: Terhubung ke RoboCar_R4';
+        btnConnect.textContent = 'Terhubung ✓';
+        btnConnect.classList.add('connected');
+      } catch (err) {
+        console.error(err);
+        bleStatus.textContent = 'BLE: Gagal / Dibatalkan';
+      }
+    });
+
+    // Kirim 1-byte ASCII ke Arduino (hanya jika perintah berubah)
+    async function sendCommand(cmd) {
+      cmdText.textContent = cmd;
+      if (!commandChar || cmd === lastSentCommand || isWriting) return;
+
+      isWriting = true;
+      try {
+        const data = new Uint8Array([cmd.charCodeAt(0)]);
+        await commandChar.writeValue(data);
+        lastSentCommand = cmd;
+      } catch (err) {
+        console.warn('BLE Write Error:', err);
+      } finally {
+        isWriting = false;
+      }
+    }
+
+    // --- 2. LOGIKA DETEKSI JARI (HAND-AGNOSTIC) ---
+    function distance(a, b) {
+      return Math.hypot(a.x - b.x, a.y - b.y);
+    }
+
+    function countExtendedFingers(lm) {
+      let count = 0;
+      // Jempol: bandingkan jarak ujung jempol (4) vs sendi (3) ke pangkal kelingking (17)
+      if (distance(lm[4], lm[17]) > distance(lm[3], lm[17]) * 1.15) count++;
+      // Telunjuk, Tengah, Manis, Kelingking (sumbu Y lebih kecil = lebih tinggi)
+      if (lm[8].y  < lm[6].y)  count++;
+      if (lm[12].y < lm[10].y) count++;
+      if (lm[16].y < lm[14].y) count++;
+      if (lm[20].y < lm[18].y) count++;
+      return count;
+    }
+
+    // --- 3. SETUP MEDIAPIPE HANDS ---
+    const videoEl = document.getElementById('inputVideo');
+    const canvasEl = document.getElementById('outputCanvas');
+    const ctx = canvasEl.getContext('2d');
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.6
+    });
+
+    hands.onResults((results) => {
+      ctx.save();
+      ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+      ctx.drawImage(results.image, 0, 0, canvasEl.width, canvasEl.height);
+
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        const lm = results.multiHandLandmarks[0];
+        drawConnectors(ctx, lm, HAND_CONNECTIONS, { color: '#38bdf8', lineWidth: 3 });
+        drawLandmarks(ctx, lm, { color: '#f43f5e', lineWidth: 1, radius: 4 });
+
+        const fingers = countExtendedFingers(lm);
+        let cmd = 'S';
+        let label = 'Stop (Kepalan)';
+
+        if (fingers === 5)      { cmd = 'F'; label = 'Maju (5 Jari)'; }
+        else if (fingers === 1) { cmd = 'L'; label = 'Belok Kiri (1 Jari)'; }
+        else if (fingers === 2) { cmd = 'R'; label = 'Belok Kanan (2 Jari)'; }
+        else if (fingers === 3) { cmd = 'B'; label = 'Mundur (3 Jari)'; }
+
+        gestureText.textContent = label;
+        sendCommand(cmd);
+        console.log(cmd);
+        
+      } else {
+        gestureText.textContent = 'Tangan tidak terdeteksi (Auto-Stop)';
+        sendCommand('S'); // Failsafe
+      }
+      ctx.restore();
+    });
+
+    const camera = new Camera(videoEl, {
+      onFrame: async () => { await hands.send({ image: videoEl }); },
+      width: 640,
+      height: 480
+    });
+    camera.start();
+  </script>
+</body>
+</html>
